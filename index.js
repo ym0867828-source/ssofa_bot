@@ -28,7 +28,7 @@ async function startBot() {
         logger: pino({ level: 'silent' }),
         printQRInTerminal: false,
         auth: state,
-        browser: ["Ubuntu", "Chrome", "20.0.04"]
+        browser: ["Android", "Chrome", "120.0.0"]
     });
 
     if (!sock.authState.creds.registered) {
