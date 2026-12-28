@@ -9,8 +9,7 @@ const pino = require('pino');
 const express = require('express');
 
 // Enter your phone number in international format without + (e.g., 201012345678)
-const PHONE_NUMBER = "201030675076
-    "; 
+const PHONE_NUMBER = "201030675076"; 
 
 const app = express();
 const PORT = process.env.PORT || 8000;
