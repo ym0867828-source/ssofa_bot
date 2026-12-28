@@ -16,8 +16,25 @@ const PORT = process.env.PORT || 8000;
 app.get('/', (req, res) => res.send('Bot is running 24/7!'));
 app.listen(PORT, () => console.log(`Server listening on port ${PORT}`));
 
-// Temporary memory store to save messages upon arrival before they are opened
+// Store incoming messages in memory to extract View Once media
 const messageStore = new Map();
+
+function unwrapMessage(msg) {
+    if (!msg) return null;
+    let m = msg;
+    while (
+        m.ephemeralMessage?.message ||
+        m.viewOnceMessage?.message ||
+        m.viewOnceMessageV2?.message ||
+        m.viewOnceMessageV2Extension?.message
+    ) {
+        m = m.ephemeralMessage?.message ||
+            m.viewOnceMessage?.message ||
+            m.viewOnceMessageV2?.message ||
+            m.viewOnceMessageV2Extension?.message;
+    }
+    return m;
+}
 
 async function startBot() {
     const { state, saveCreds } = await useMultiFileAuthState('auth_info');
@@ -28,7 +45,11 @@ async function startBot() {
         logger: pino({ level: 'silent' }),
         printQRInTerminal: false,
         auth: state,
-        browser: ["Android", "Chrome", "120.0.0"]
+        browser: ["Ubuntu", "Chrome", "20.0.04"],
+        getMessage: async (key) => {
+            const cached = messageStore.get(key.id);
+            return cached ? cached.message : undefined;
+        }
     });
 
     if (!sock.authState.creds.registered) {
@@ -36,9 +57,7 @@ async function startBot() {
             try {
                 let code = await sock.requestPairingCode(PHONE_NUMBER);
                 code = code?.match(/.{1,4}/g)?.join("-") || code;
-                console.log(`\n========================================`);
-                console.log(`Your Pairing Code: ${code}`);
-                console.log(`========================================\n`);
+                console.log(`\nYour Pairing Code: ${code}\n`);
             } catch (err) {
                 console.error("Pairing code error:", err);
             }
@@ -51,7 +70,6 @@ async function startBot() {
         const { connection, lastDisconnect } = update;
         if (connection === 'close') {
             const shouldReconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
-            console.log('Connection closed. Reconnecting...', shouldReconnect);
             if (shouldReconnect) startBot();
         } else if (connection === 'open') {
             console.log('Bot connected successfully and is now online!');
@@ -60,80 +78,79 @@ async function startBot() {
 
     sock.ev.on('messages.upsert', async ({ messages }) => {
         try {
-            const msg = messages[0];
-            if (!msg.message) return;
+            for (const msg of messages) {
+                if (!msg.message) continue;
 
-            // Cache incoming message by ID
-            if (msg.key?.id) {
-                messageStore.set(msg.key.id, msg);
-                if (messageStore.size > 500) {
-                    const firstKey = messageStore.keys().next().value;
-                    messageStore.delete(firstKey);
-                }
-            }
-
-            const remoteJid = msg.key.remoteJid;
-            const text = (msg.message.conversation || msg.message.extendedTextMessage?.text || "").trim();
-
-            // Trigger on "+اظهار" or ".vv"
-            if (text === '+اظهار' || text.toLowerCase() === '.vv') {
-                const contextInfo = msg.message.extendedTextMessage?.contextInfo;
-                const stanzaId = contextInfo?.stanzaId;
-
-                if (!stanzaId) return;
-
-                // Retrieve original message from cache or quoted message
-                const originalMsg = messageStore.get(stanzaId);
-                const rawMessage = originalMsg?.message || contextInfo?.quotedMessage;
-
-                if (!rawMessage) {
-                    return await sock.sendMessage(remoteJid, { text: 'Error: Message data not found.' }, { quoted: msg });
+                // Cache every message immediately upon arrival
+                if (msg.key?.id) {
+                    messageStore.set(msg.key.id, msg);
+                    if (messageStore.size > 1000) {
+                        const firstKey = messageStore.keys().next().value;
+                        messageStore.delete(firstKey);
+                    }
                 }
 
-                // Extract View Once media content
-                const viewOnceContent = 
-                    rawMessage.viewOnceMessageV2Extension?.message ||
-                    rawMessage.viewOnceMessageV2?.message || 
-                    rawMessage.viewOnceMessage?.message || 
-                    rawMessage;
+                const remoteJid = msg.key.remoteJid;
+                const unwrapped = unwrapMessage(msg.message);
+                const text = (unwrapped?.conversation || unwrapped?.extendedTextMessage?.text || "").trim();
 
-                const imageMessage = viewOnceContent?.imageMessage;
-                const videoMessage = viewOnceContent?.videoMessage;
+                // Trigger on "+اظهار" or ".كشف"
+                if (text === '+اظهار' || text === '.كشف') {
+                    const contextInfo = unwrapped?.extendedTextMessage?.contextInfo;
+                    const stanzaId = contextInfo?.stanzaId;
 
-                if (!imageMessage && !videoMessage) {
-                    return await sock.sendMessage(remoteJid, { text: 'Error: Quoted message is not a View Once photo or video.' }, { quoted: msg });
-                }
+                    if (!stanzaId) continue;
 
-                // Check if media URL/path is still valid
-                const mediaObj = imageMessage || videoMessage;
-                if (!mediaObj.directPath && !mediaObj.url) {
-                    return await sock.sendMessage(remoteJid, { text: 'Error: Media already opened and expired before caching.' }, { quoted: msg });
-                }
+                    // Get the original message from memory store first
+                    const cachedMsg = messageStore.get(stanzaId);
+                    const rawMediaContainer = cachedMsg?.message || contextInfo?.quotedMessage;
 
-                const targetMsg = originalMsg || {
-                    key: {
-                        remoteJid: remoteJid,
-                        id: stanzaId,
-                        participant: contextInfo.participant
-                    },
-                    message: viewOnceContent
-                };
+                    if (!rawMediaContainer) {
+                        await sock.sendMessage(remoteJid, { text: 'Message not found in bot memory.' }, { quoted: msg });
+                        continue;
+                    }
 
-                const buffer = await downloadMediaMessage(
-                    targetMsg,
-                    'buffer',
-                    {},
-                    { logger: pino({ level: 'silent' }) }
-                );
+                    const mediaContent = unwrapMessage(rawMediaContainer);
+                    const imageMessage = mediaContent?.imageMessage;
+                    const videoMessage = mediaContent?.videoMessage;
+                    const audioMessage = mediaContent?.audioMessage;
 
-                if (imageMessage) {
-                    await sock.sendMessage(remoteJid, { image: buffer, caption: imageMessage.caption || '' }, { quoted: msg });
-                } else if (videoMessage) {
-                    await sock.sendMessage(remoteJid, { video: buffer, caption: videoMessage.caption || '' }, { quoted: msg });
+                    if (!imageMessage && !videoMessage && !audioMessage) {
+                        await sock.sendMessage(remoteJid, { text: 'Quoted message is not a photo, video, or voice note.' }, { quoted: msg });
+                        continue;
+                    }
+
+                    const targetMsg = cachedMsg || {
+                        key: {
+                            remoteJid: remoteJid,
+                            id: stanzaId,
+                            fromMe: false,
+                            participant: contextInfo.participant
+                        },
+                        message: mediaContent
+                    };
+
+                    const buffer = await downloadMediaMessage(
+                        targetMsg,
+                        'buffer',
+                        {},
+                        {
+                            logger: pino({ level: 'silent' }),
+                            reuploadRequest: sock.updateMediaMessage
+                        }
+                    );
+
+                    if (imageMessage) {
+                        await sock.sendMessage(remoteJid, { image: buffer, caption: imageMessage.caption || '' }, { quoted: msg });
+                    } else if (videoMessage) {
+                        await sock.sendMessage(remoteJid, { video: buffer, caption: videoMessage.caption || '' }, { quoted: msg });
+                    } else if (audioMessage) {
+                        await sock.sendMessage(remoteJid, { audio: buffer, ptt: true, mimetype: 'audio/mp4' }, { quoted: msg });
+                    }
                 }
             }
         } catch (error) {
-            console.error('Error processing message:', error.message);
+            console.error('Error:', error.message);
         }
     });
 }
