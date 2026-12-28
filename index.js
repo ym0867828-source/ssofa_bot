@@ -8,13 +8,16 @@ const {
 const pino = require('pino');
 const express = require('express');
 
-// ضع رقم هاتفك هنا بالصيغة الدولية بدون +
+// Enter your phone number in international format without + (e.g., 201012345678)
 const PHONE_NUMBER = "201030675076"; 
 
 const app = express();
 const PORT = process.env.PORT || 8000;
-app.get('/', (req, res) => res.send('Bot is running!'));
+app.get('/', (req, res) => res.send('Bot is running 24/7!'));
 app.listen(PORT, () => console.log(`Server listening on port ${PORT}`));
+
+// Temporary memory store to save messages upon arrival before they are opened
+const messageStore = new Map();
 
 async function startBot() {
     const { state, saveCreds } = await useMultiFileAuthState('auth_info');
@@ -33,9 +36,11 @@ async function startBot() {
             try {
                 let code = await sock.requestPairingCode(PHONE_NUMBER);
                 code = code?.match(/.{1,4}/g)?.join("-") || code;
-                console.log(`\nكود الربط الخاص بك هو: ${code}\n`);
+                console.log(`\n========================================`);
+                console.log(`Your Pairing Code: ${code}`);
+                console.log(`========================================\n`);
             } catch (err) {
-                console.error("خطأ في كود الاقتران:", err);
+                console.error("Pairing code error:", err);
             }
         }, 3000);
     }
@@ -46,9 +51,10 @@ async function startBot() {
         const { connection, lastDisconnect } = update;
         if (connection === 'close') {
             const shouldReconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
+            console.log('Connection closed. Reconnecting...', shouldReconnect);
             if (shouldReconnect) startBot();
         } else if (connection === 'open') {
-            console.log('تم ربط البوت بنجاح وهو يعمل الآن!');
+            console.log('Bot connected successfully and is now online!');
         }
     });
 
@@ -57,40 +63,64 @@ async function startBot() {
             const msg = messages[0];
             if (!msg.message) return;
 
+            // Cache incoming message by ID
+            if (msg.key?.id) {
+                messageStore.set(msg.key.id, msg);
+                if (messageStore.size > 500) {
+                    const firstKey = messageStore.keys().next().value;
+                    messageStore.delete(firstKey);
+                }
+            }
+
             const remoteJid = msg.key.remoteJid;
-            const text = msg.message.conversation || msg.message.extendedTextMessage?.text || "";
+            const text = (msg.message.conversation || msg.message.extendedTextMessage?.text || "").trim();
 
-            if (text.trim() === '+اظهار') {
+            // Trigger on "+اظهار" or ".vv"
+            if (text === '+اظهار' || text.toLowerCase() === '.vv') {
                 const contextInfo = msg.message.extendedTextMessage?.contextInfo;
-                const quotedMsg = contextInfo?.quotedMessage;
+                const stanzaId = contextInfo?.stanzaId;
 
-                if (!quotedMsg) return;
+                if (!stanzaId) return;
 
-                // دعم جميع صيغ العرض لمرة واحدة القديمة والجديدة
+                // Retrieve original message from cache or quoted message
+                const originalMsg = messageStore.get(stanzaId);
+                const rawMessage = originalMsg?.message || contextInfo?.quotedMessage;
+
+                if (!rawMessage) {
+                    return await sock.sendMessage(remoteJid, { text: 'Error: Message data not found.' }, { quoted: msg });
+                }
+
+                // Extract View Once media content
                 const viewOnceContent = 
-                    quotedMsg.viewOnceMessageV2Extension?.message ||
-                    quotedMsg.viewOnceMessageV2?.message || 
-                    quotedMsg.viewOnceMessage?.message || 
-                    quotedMsg;
+                    rawMessage.viewOnceMessageV2Extension?.message ||
+                    rawMessage.viewOnceMessageV2?.message || 
+                    rawMessage.viewOnceMessage?.message || 
+                    rawMessage;
 
                 const imageMessage = viewOnceContent?.imageMessage;
                 const videoMessage = viewOnceContent?.videoMessage;
 
                 if (!imageMessage && !videoMessage) {
-                    return await sock.sendMessage(remoteJid, { text: 'لم يتم التعرف على الوسائط.' }, { quoted: msg });
+                    return await sock.sendMessage(remoteJid, { text: 'Error: Quoted message is not a View Once photo or video.' }, { quoted: msg });
                 }
 
-                const fakeMsg = {
+                // Check if media URL/path is still valid
+                const mediaObj = imageMessage || videoMessage;
+                if (!mediaObj.directPath && !mediaObj.url) {
+                    return await sock.sendMessage(remoteJid, { text: 'Error: Media already opened and expired before caching.' }, { quoted: msg });
+                }
+
+                const targetMsg = originalMsg || {
                     key: {
                         remoteJid: remoteJid,
-                        id: contextInfo.stanzaId,
+                        id: stanzaId,
                         participant: contextInfo.participant
                     },
                     message: viewOnceContent
                 };
 
                 const buffer = await downloadMediaMessage(
-                    fakeMsg,
+                    targetMsg,
                     'buffer',
                     {},
                     { logger: pino({ level: 'silent' }) }
@@ -103,7 +133,7 @@ async function startBot() {
                 }
             }
         } catch (error) {
-            console.error('خطأ أثناء المعالجة:', error);
+            console.error('Error processing message:', error.message);
         }
     });
 }
