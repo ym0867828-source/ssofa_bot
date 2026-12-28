@@ -12,6 +12,7 @@ const SIGNATURE = 'made by ssofa';
 
 const sessions = new Map();
 const botSentIds = new Set();
+const messageStore = new Map();
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 let pairingRequested = false;
 let sock;
@@ -23,6 +24,16 @@ function withFooter(text) {
 function getSenderJid(msg) {
   if (msg.key.fromMe) return OWNER_JID;
   return msg.key.participant || msg.key.remoteJid;
+}
+
+function saveMessage(m) {
+  const id = m?.key?.id;
+  if (!id || !m?.message) return;
+  messageStore.set(id, m);
+  if (messageStore.size > 1000) {
+    const firstKey = messageStore.keys().next().value;
+    messageStore.delete(firstKey);
+  }
 }
 
 function unwrapMessage(m) {
@@ -69,6 +80,10 @@ async function startBot() {
     auth: state,
     logger: pino({ level: 'silent' }),
     browser: ['Ubuntu', 'Chrome', '20.0.04'],
+    getMessage: async (key) => {
+      const cached = key?.id ? messageStore.get(key.id) : null;
+      return cached?.message || undefined;
+    },
   });
 
   sock.ev.on('creds.update', saveCreds);
@@ -108,6 +123,9 @@ async function startBot() {
     try {
       const msg = messages[0];
       if (!msg?.message || !msg.key?.id) return;
+
+      saveMessage(msg);
+
       if (botSentIds.has(msg.key.id)) return;
 
       const senderJid = getSenderJid(msg);
@@ -124,7 +142,11 @@ async function startBot() {
         const stateObj = sessions.get(jid);
         if (stateObj.step === 'text') {
           if (!text) {
-            await sendTracked(jid, { text: withFooter('اكتب النص الأول (مش فاضي).') }, { quoted: msg });
+            await sendTracked(
+              jid,
+              { text: withFooter('اكتب النص الأول (مش فاضي).') },
+              { quoted: msg }
+            );
             return;
           }
           stateObj.payload = text;
@@ -135,7 +157,11 @@ async function startBot() {
         if (stateObj.step === 'count') {
           const parsed = parseInt(text, 10);
           if (Number.isNaN(parsed) || parsed <= 0) {
-            await sendTracked(jid, { text: withFooter('اكتب رقم صحيح أكبر من 0.') }, { quoted: msg });
+            await sendTracked(
+              jid,
+              { text: withFooter('اكتب رقم صحيح أكبر من 0.') },
+              { quoted: msg }
+            );
             return;
           }
           const count = Math.min(parsed, 100);
@@ -160,9 +186,17 @@ async function startBot() {
       }
 
       if (text === '.كشف') {
-        const quoted = msg.message.extendedTextMessage?.contextInfo?.quotedMessage;
+        const ctx = msg.message.extendedTextMessage?.contextInfo;
+        const quotedId = ctx?.stanzaId;
+        const cachedMsg = quotedId ? messageStore.get(quotedId) : null;
+        const quoted = cachedMsg?.message || ctx?.quotedMessage;
+
         if (!quoted) {
-          await sendTracked(jid, { text: withFooter('اعمل Reply على صورة أو فيديو أو ريكورد الأول.') }, { quoted: msg });
+          await sendTracked(
+            jid,
+            { text: withFooter('اعمل Reply على صورة أو فيديو أو ريكورد الأول.') },
+            { quoted: msg }
+          );
           return;
         }
 
@@ -176,13 +210,21 @@ async function startBot() {
           : null;
 
         if (!mediaType) {
-          await sendTracked(jid, { text: withFooter('الرسالة دي مش صورة أو فيديو أو ريكورد.') }, { quoted: msg });
+          await sendTracked(
+            jid,
+            { text: withFooter('الرسالة دي مش صورة أو فيديو أو ريكورد.') },
+            { quoted: msg }
+          );
           return;
         }
 
         const mediaObj = unwrapped[`${mediaType}Message`];
         if (!mediaObj?.mediaKey || (!mediaObj?.directPath && !mediaObj?.url)) {
-          await sendTracked(jid, { text: withFooter('مفاتيح الميديا ناقصة أو منتهية، مش هينفع تتفك.') }, { quoted: msg });
+          await sendTracked(
+            jid,
+            { text: withFooter('مفاتيح الميديا ناقصة أو منتهية، مش هينفع تتفك.') },
+            { quoted: msg }
+          );
           return;
         }
 
@@ -204,7 +246,11 @@ async function startBot() {
           }
         } catch (err) {
           console.error('Reveal error:', err?.message || err);
-          await sendTracked(jid, { text: withFooter('تعذر تحميل/فك الميديا دي.') }, { quoted: msg });
+          await sendTracked(
+            jid,
+            { text: withFooter('تعذر تحميل/فك الميديا دي.') },
+            { quoted: msg }
+          );
         }
       }
     } catch (err) {
